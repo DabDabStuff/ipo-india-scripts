@@ -154,9 +154,17 @@ def parse_single_date(raw: Any, fallback_year: Optional[int] = None) -> Optional
     if not s or "tba" in s.lower():
         return None
 
+    def _valid_date(yr: int, mon: int, day: int) -> Optional[str]:
+        if not (2020 <= yr <= 2035):
+            return None
+        try:
+            return dt.date(yr, mon, day).isoformat()
+        except ValueError:
+            return None
+
     m_iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
     if m_iso:
-        return f"{m_iso.group(1)}-{m_iso.group(2)}-{m_iso.group(3)}"
+        return _valid_date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
 
     m_dmy = re.match(r"^(\d{1,2})\s+([A-Za-z]{3,})\s+(\d{4})", s)
     if m_dmy:
@@ -164,14 +172,14 @@ def parse_single_date(raw: Any, fallback_year: Optional[int] = None) -> Optional
         mon = MONTH_MAP.get(m_dmy.group(2)[:4].lower()) or MONTH_MAP.get(m_dmy.group(2)[:3].lower())
         yr = int(m_dmy.group(3))
         if mon:
-            return f"{yr:04d}-{mon:02d}-{day:02d}"
+            return _valid_date(yr, mon, day)
 
     m_dm = re.match(r"^(\d{1,2})\s+([A-Za-z]{3,})$", s)
     if m_dm and fallback_year:
         day = int(m_dm.group(1))
         mon = MONTH_MAP.get(m_dm.group(2)[:3].lower())
         if mon:
-            return f"{fallback_year:04d}-{mon:02d}-{day:02d}"
+            return _valid_date(fallback_year, mon, day)
 
     m_nse = re.match(r"^(\d{1,2})-([A-Za-z]{3})-(\d{4})$", s)
     if m_nse:
@@ -179,7 +187,7 @@ def parse_single_date(raw: Any, fallback_year: Optional[int] = None) -> Optional
         mon = MONTH_MAP.get(m_nse.group(2).lower())
         yr = int(m_nse.group(3))
         if mon:
-            return f"{yr:04d}-{mon:02d}-{day:02d}"
+            return _valid_date(yr, mon, day)
     return None
 
 
@@ -414,8 +422,9 @@ def extract_ipowatch_subscriptions(detail: Dict[str, Any]) -> Dict[str, Optional
     return out
 
 
-def extract_ipowatch_fundamentals(detail: Dict[str, Any]) -> Dict[str, Any]:
+def extract_ipowatch_fundamentals(detail: Dict[str, Any], price_upper: float = 0.0) -> Dict[str, Any]:
     pe_upper: Optional[float] = None
+    eps_rs: Optional[float] = None
     roce_pct: Optional[float] = None
     roe_pct: Optional[float] = None
     debt_eq: Optional[float] = None
@@ -438,6 +447,8 @@ def extract_ipowatch_fundamentals(detail: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             if "p/e" in label or "price/earning" in label:
                 pe_upper = val
+            elif "eps" in label or "earning per share" in label:
+                eps_rs = val
             elif "roce" in label:
                 roce_pct = val
             elif "roe" in label or "ronw" in label or "return on net worth" in label:
@@ -452,6 +463,10 @@ def extract_ipowatch_fundamentals(detail: Dict[str, Any]) -> Dict[str, Any]:
                 ebitda_margin_pct = val
             elif "pat margin" in label:
                 pat_margin_pct = val
+
+    # Auto-derive P/E from Price Upper / Basic EPS when IPOWatch omits an explicit P/E row
+    if pe_upper is None and eps_rs is not None and eps_rs > 0 and price_upper > 0:
+        pe_upper = round(price_upper / eps_rs, 1)
 
     fin_list = detail.get("financialValue")
     fin_history: List[Dict[str, Any]] = []
@@ -691,7 +706,7 @@ def build_ipowatch_records(today: dt.date) -> Tuple[List[Dict[str, Any]], List[D
                 })
 
         subs = extract_ipowatch_subscriptions(d)
-        fundamentals = extract_ipowatch_fundamentals(d)
+        fundamentals = extract_ipowatch_fundamentals(d, price_upper)
         ipowatch_list_px = to_float(d.get("listingPrice")) or to_float(summary.get("listingPrice"))
 
         emp_disc = to_float(d.get("employeeDiscount"))
