@@ -3,10 +3,11 @@ name: Sync IPO India Hub Live Feed
 on:
   workflow_dispatch:
   schedule:
-    # Every 30 minutes 08:30-23:00 IST (03:00-17:30 UTC), Monday to Saturday
-    - cron: '0,30 3-17 * * 1-6'
-    # Twice on Sunday for Monday upcoming IPO / GMP updates (12:00 & 21:00 IST)
-    - cron: '30 6,15 * * 0'
+    # Every 30 minutes at off-peak minutes (:13, :43) 08:43-23:13 IST (03:13-17:43 UTC), Mon-Sat
+    # Off-peak minutes avoid GitHub Actions :00/:30 free-tier cron queue delays
+    - cron: '13,43 3-17 * * 1-6'
+    # Twice on Sunday for Monday upcoming IPO updates (12:13 & 21:13 IST)
+    - cron: '43 6,15 * * 0'
 
 permissions:
   contents: read
