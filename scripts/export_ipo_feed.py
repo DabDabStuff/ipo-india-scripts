@@ -5,8 +5,9 @@ for `Mod Tools -> Upload & Merge Live IPO Feed (.json)` inside `ipo-india-hub`.
 
 Uses Python standard library only and reads exclusively public market endpoints:
   - IPOWatch Next.js APIs (active/upcoming listings, GMP, GMP history, subscription, KPIs, financials)
+  - IPOJi public IPO pages (application-wise subscription for bHNI/sHNI/Retail + P/E backfill; robots.txt explicitly allows public factual IPO data)
   - NSE Live IPO Current Issue & Recent Public Past Issues JSON APIs
-  - NSE EOD Bhavcopy CSV archives (latest market prices & listing-day open/high/close)
+  - NSE & BSE EOD Bhavcopy CSV archives (latest market prices & listing-day open/high/close)
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+from html.parser import HTMLParser
 import http.cookiejar
 import io
 import json
@@ -779,6 +781,190 @@ def build_ipowatch_records(today: dt.date) -> Tuple[List[Dict[str, Any]], List[D
     return catalog, drhps
 
 
+class _SimpleTableParser(HTMLParser):
+    """Minimal stdlib HTML table extractor (zero third-party dependencies)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: List[List[List[str]]] = []
+        self._in_table = 0
+        self._cur_table: List[List[str]] = []
+        self._cur_row: Optional[List[str]] = None
+        self._cur_cell: Optional[List[str]] = None
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t == "table":
+            self._in_table += 1
+            if self._in_table == 1:
+                self._cur_table = []
+        elif self._in_table == 1:
+            if t == "tr":
+                self._cur_row = []
+            elif t in ("td", "th") and self._cur_row is not None:
+                self._cur_cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "table":
+            if self._in_table == 1 and self._cur_table:
+                self.tables.append(self._cur_table)
+                self._cur_table = []
+            self._in_table = max(0, self._in_table - 1)
+        elif self._in_table == 1:
+            if t in ("td", "th") and self._cur_cell is not None and self._cur_row is not None:
+                txt = re.sub(r"\s+", " ", "".join(self._cur_cell)).strip()
+                self._cur_row.append(txt)
+                self._cur_cell = None
+            elif t == "tr" and self._cur_row is not None:
+                if any(c for c in self._cur_row):
+                    self._cur_table.append(self._cur_row)
+                self._cur_row = None
+
+    def handle_data(self, data: str) -> None:
+        if self._cur_cell is not None:
+            self._cur_cell.append(data)
+
+
+def _parse_x_multiple(raw: str) -> Optional[float]:
+    if not raw:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)\s*x?", raw.replace(",", ""), re.I)
+    if not m:
+        return None
+    val = to_float(m.group(1))
+    return round(val, 2) if val is not None and val >= 0 else None
+
+
+def enrich_with_ipoji_app_sub(catalog: List[Dict[str, Any]], today: dt.date) -> int:
+    """
+    Enriches active and recently-closed IPOs with exact application-wise subscription
+    (bhni.appsSub, shni.appsSub, retail.appsSub, niiTotal.appsSub) and P/E backfill
+    from ipoji.com (whose robots.txt explicitly welcomes public factual IPO data crawlers).
+    """
+    if not catalog:
+        return 0
+    try:
+        index_html = fetch_text("https://www.ipoji.com/ipo", timeout=12, referer="https://www.ipoji.com/")
+    except Exception as exc:
+        print(f"[warn] IPOJi index fetch skipped ({exc}).", file=sys.stderr)
+        return 0
+
+    raw_links = sorted(set(re.findall(r'href="(/ipo/[a-z0-9-]+)"', index_html)))
+    skip_paths = {
+        "/ipo/mainboard-ipo",
+        "/ipo/sme-ipo",
+        "/ipo/current-ipo",
+        "/ipo/upcoming-ipo",
+        "/ipo/listed-ipo",
+    }
+    link_by_norm: Dict[str, str] = {}
+    for href in raw_links:
+        if not href.endswith("-ipo") or href in skip_paths:
+            continue
+        slug_part = href[len("/ipo/") : -len("-ipo")]
+        key = norm_match_key(slug_part.replace("-", " "))
+        if key:
+            link_by_norm[key] = href
+
+    if not link_by_norm:
+        return 0
+
+    cutoff_recent = (today - dt.timedelta(days=10)).isoformat()
+    today_iso = today.isoformat()
+    enriched_count = 0
+
+    for item in catalog:
+        open_date = str(item.get("openDate") or "")
+        listing_date = str(item.get("listingDate") or "")
+        # Only fetch IPOJi pages for IPOs that have opened (or are opening soon without P/E)
+        is_bidding_or_recent = bool(open_date and open_date <= today_iso and (not listing_date or listing_date >= cutoff_recent))
+        needs_pe_only = not is_bidding_or_recent and item.get("peUpper") is None
+        if not is_bidding_or_recent and not needs_pe_only:
+            continue
+
+        company_key = norm_match_key(str(item.get("companyName") or ""))
+        if not company_key:
+            continue
+
+        matched_href = link_by_norm.get(company_key)
+        if not matched_href and len(company_key) >= 6:
+            for k, href in link_by_norm.items():
+                if len(k) >= 6 and (k.startswith(company_key) or company_key.startswith(k) or company_key in k or k in company_key):
+                    matched_href = href
+                    break
+        if not matched_href:
+            continue
+
+        try:
+            page_html = fetch_text(
+                f"https://www.ipoji.com{matched_href}",
+                timeout=10,
+                referer="https://www.ipoji.com/ipo",
+            )
+        except Exception:
+            continue
+
+        parser = _SimpleTableParser()
+        parser.feed(page_html)
+
+        updated_this = False
+
+        # 1. Extract Application-Wise Subscription Table
+        if is_bidding_or_recent:
+            for tbl in parser.tables:
+                if len(tbl) < 2:
+                    continue
+                header_cells = [c.lower() for c in tbl[0]]
+                header_joined = " ".join(header_cells)
+                if "application" not in header_joined:
+                    continue
+                # Find value row (last non-empty data row with numbers)
+                val_row = tbl[-1]
+                if len(val_row) != len(header_cells):
+                    # Try second row if last row has different shape
+                    val_row = tbl[1]
+                for idx, h in enumerate(header_cells):
+                    if idx >= len(val_row):
+                        continue
+                    v = _parse_x_multiple(val_row[idx])
+                    if v is None or v <= 0:
+                        continue
+                    if "bhni" in h or "bnii" in h or "10l+" in h or "> 10" in h:
+                        item.setdefault("bhni", {"sharesSub": None, "appsSub": None})["appsSub"] = v
+                        updated_this = True
+                    elif "shni" in h or "snii" in h or "2-10" in h or "< 10" in h:
+                        item.setdefault("shni", {"sharesSub": None, "appsSub": None})["appsSub"] = v
+                        updated_this = True
+                    elif "retail" in h or "rii" in h or "individual" in h:
+                        item.setdefault("retail", {"sharesSub": None, "appsSub": None})["appsSub"] = v
+                        updated_this = True
+                    elif "nii" in h or "hni" in h:
+                        item.setdefault("niiTotal", {"sharesSub": None, "appsSub": None})["appsSub"] = v
+                        updated_this = True
+                if updated_this:
+                    break
+
+        # 2. Backfill P/E Pre IPO if missing from IPOWatch
+        if item.get("peUpper") is None:
+            pe_match = re.search(
+                r"P/E\s*Pre\s*IPO[^0-9]{0,80}(\d+(?:\.\d+)?)",
+                page_html,
+                re.I,
+            )
+            if pe_match:
+                pe_val = to_float(pe_match.group(1))
+                if pe_val is not None and 0 < pe_val < 5000:
+                    item["peUpper"] = round(pe_val, 1)
+                    updated_this = True
+
+        if updated_this:
+            enriched_count += 1
+
+    print(f"[info] Enriched {enriched_count} IPOs with IPOJi application-wise subscription / P/E.", file=sys.stderr)
+    return enriched_count
+
+
 def fetch_live_nse_holidays(opener: Optional[urllib.request.OpenerDirector] = None) -> Dict[str, str]:
     merged: Dict[str, str] = dict(NSE_HOLIDAY_MAP)
     try:
@@ -961,6 +1147,11 @@ def main() -> int:
         print(f"[warn] IPOWatch feed fetch skipped ({exc}); continuing with NSE Bhavcopy & Holidays only.", file=sys.stderr)
         catalog, drhps = [], []
 
+    try:
+        enrich_with_ipoji_app_sub(catalog, today)
+    except Exception as exc:
+        print(f"[warn] IPOJi application-wise enrichment skipped ({exc}).", file=sys.stderr)
+
     latest_quotes, nse_recent_syms, nse_holidays = enrich_with_nse_data(
         catalog,
         today,
@@ -1008,9 +1199,17 @@ def main() -> int:
     )
     for item in catalog:
         gmp_str = f"GMP ₹{item['gmpRs']} ({item.get('gmpPct', 0)}%)" if "gmpRs" in item else "GMP N/A"
+        bhni_app = (item.get("bhni") or {}).get("appsSub")
+        shni_app = (item.get("shni") or {}).get("appsSub")
+        ret_app = (item.get("retail") or {}).get("appsSub")
+        app_str = (
+            f" | Apps bHNI={bhni_app}x sHNI={shni_app}x RII={ret_app}x"
+            if any(v is not None for v in (bhni_app, shni_app, ret_app))
+            else ""
+        )
         print(
             f"  - {item['companyName']} [{item['segment']}] {item['openDate']}..{item['closeDate']} "
-            f"| ₹{item['priceFloor']}-₹{item['priceUpper']} | Lot {item['lotSize']} | {gmp_str}"
+            f"| ₹{item['priceFloor']}-₹{item['priceUpper']} | Lot {item['lotSize']} | {gmp_str}{app_str}"
         )
     for d in drhps:
         print(f"  - [DRHP] {d['companyName']} ({d['sector']}) | {d['expectedWindow']}")
