@@ -715,6 +715,28 @@ def build_ipowatch_records(today: dt.date) -> Tuple[List[Dict[str, Any]], List[D
         has_sh_quota = subs["shareholder"] is not None
         has_emp_quota = (subs["employee"] is not None) or (emp_disc is not None and emp_disc > 0)
 
+        reg_name_raw = str(d.get("registrar") or "").strip()
+        reg_low = reg_name_raw.lower()
+        resolved_reg_id: Optional[str] = None
+        if re.search(r"mufg|link\s*intime|intime", reg_low):
+            resolved_reg_id = "MUFG_INTIME"
+        elif re.search(r"kfin|karvy", reg_low):
+            resolved_reg_id = "KFINTECH"
+        elif "bigshare" in reg_low:
+            resolved_reg_id = "BIGSHARE"
+        elif "maashitla" in reg_low:
+            resolved_reg_id = "MAASHITLA"
+        elif "purva" in reg_low:
+            resolved_reg_id = "PURVA"
+        elif "skyline" in reg_low:
+            resolved_reg_id = "SKYLINE"
+        elif "cameo" in reg_low:
+            resolved_reg_id = "CAMEO"
+        elif "beetal" in reg_low:
+            resolved_reg_id = "BEETAL"
+        elif re.search(r"\bmas\b|masserv", reg_low):
+            resolved_reg_id = "MAS"
+
         record: Dict[str, Any] = {
             "slug": slug,
             "companyName": name,
@@ -723,7 +745,8 @@ def build_ipowatch_records(today: dt.date) -> Tuple[List[Dict[str, Any]], List[D
             "exchange": exchange,
             "sector": sector,
             "priceBandPending": True if price_band_pending else None,
-            "registrarName": str(d.get("registrar") or "").strip() or None,
+            "registrarId": resolved_reg_id,
+            "registrarName": reg_name_raw or None,
             "leadManager": ", ".join(lead_list) if lead_list else None,
             "leadManagers": lead_list or None,
             "openDate": open_date,
